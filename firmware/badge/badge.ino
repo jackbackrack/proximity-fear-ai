@@ -1,8 +1,9 @@
 // Proximity Fear Badge: main firmware.
 //
 // Board: adafruit:nrf52:proximityfear (firmware/arduino, install_variant.sh).
-// The button steps through four modes, SYNC -> FEAR -> SOUND -> BEAT (starts in SYNC);
-// each mode announces itself with a short flash (violet / red / green / blue). A quick
+// The button steps through five modes, SYNC -> FEAR -> SOUND -> BEAT -> HEART (starts in
+// SYNC); each mode announces itself with a short flash (violet / red / green / blue /
+// pink). A quick
 // double press restarts sync (forgets the lock, two violet flashes):
 //
 // FEAR (fw-02): the VL53L4CX measures the distance to whoever is in front and the heart
@@ -36,14 +37,15 @@
 //   (3 s timbre average) lit by each ring's band (outer bass, middle mids, inner
 //   treble). Gamma 2.2 + dithering as in the radar.
 //
-// SYNC (fw-05): badge-to-badge beat sync, face to face over IR (SYNC_BLE = false):
+// SYNC (fw-05): badge-to-badge beat sync. SYNC_BLE = true (default, antennas fitted)
+//   uses BLE (below); with SYNC_BLE = false it syncs face to face over IR:
 //   the ToF gates the IR receiver/transmitter on when something is within 2 m; each
 //   beat is sent as a 38 kHz burst after a random 40-160 ms delay that the burst length
 //   encodes; a receiving badge pulls its phase toward the sender's beat, spread over
 //   ~0.25 s so no beat is skipped. Fixed 60 bpm, so badges stay in step out of sight;
 //   once linked, the badge keeps its sync state and colour indefinitely out of sight and
 //   re-syncs when the badges see each other again (magenta only before first contact).
-//   With SYNC_BLE = true (once antennas fit) the BLE version below is used instead:
+//   BLE version (SYNC_BLE = true):
 //   Each badge
 //   broadcasts its beat phase and bpm in a non-connectable advertisement and listens
 //   for the others (no pairing). Peers in range (weighted by RSSI) pull each other's
@@ -52,9 +54,17 @@
 //   Colour: blue alone; hearing another badge, yellow when the beats are a quarter beat
 //   or more apart, orange closing in, red when locked in step.
 //
+// HEART: shows the wearer's own heartbeat from a Polar H10 (or any Bluetooth heart-rate
+//   strap: standard Heart Rate service, no pairing). The badge scans for the strap and
+//   connects to the first one it hears; each lub-dub ripple (red) is timed from the
+//   strap's beat-to-beat (RR) intervals, so it follows every beat, not just the average.
+//   Breathing blue = looking for the strap; breathing amber = connected but no skin
+//   contact / no heart rate yet. No antenna is fitted, so keep the strap close (it's on
+//   your chest, ~30 cm away).
+//
 // The sensor a mode doesn't use is idled (ToF ranging stopped with XSHUT high /
 // PDM stopped). USB serial prints status twice a second; '+' / '-' change sound
-// sensitivity; 'F' / 'S' / 'B' / 'Y' select FEAR / SOUND / BEAT / SYNC.
+// sensitivity; 'F' / 'S' / 'B' / 'Y' / 'H' select FEAR / SOUND / BEAT / SYNC / HEART.
 //
 // Firmware rules (proximity_fear/main.py): the variant leaves the IR receiver off;
 // ToF "off" is stopped ranging with XSHUT high, never XSHUT low; CHG_EN is released
@@ -76,7 +86,7 @@ static const uint8_t RING_START[3] = {0, 10, 26};
 Adafruit_NeoPixel ring(LED_RING_COUNT, PIN_LED_DATA, NEO_GRB + NEO_KHZ800);
 VL53L4CX tof(&Wire, PIN_TOF_XSHUT);
 
-enum Mode { MODE_FEAR, MODE_SOUND, MODE_BEAT, MODE_SYNC };
+enum Mode { MODE_FEAR, MODE_SOUND, MODE_BEAT, MODE_SYNC, MODE_HEART };
 enum ButtonEvent { BUTTON_NONE, BUTTON_SHORT, BUTTON_DOUBLE, BUTTON_LONG };
 
 // SYNC peer record (BLE path); defined up here so Arduino's generated prototypes see it.
@@ -86,7 +96,9 @@ struct Peer {
   float phase;        // its phase when that packet was sent (~ at rxMs)
   float ownBpm;       // its distance-driven rate
   float effBpm;       // the rate it is actually beating at
-  int8_t rssi;
+  int8_t rssi;        // last packet's signal strength
+  float rssiAvg;      // smoothed over ~0.5 s (what the coupling uses)
+  bool inRange;       // joined (smoothed >= RSSI_JOIN), until it drops below RSSI_LEAVE
 };
 static Mode mode = MODE_FEAR;
 
@@ -150,7 +162,9 @@ static const uint16_t SYNC_COMPANY_ID = 0xFFFF;  // Bluetooth SIG "test / no com
 static const uint8_t SYNC_MAGIC[2] = {'P', 'F'};
 static const uint8_t SYNC_VERSION = 1;
 static const float SYNC_BPM = 60.0f;        // SYNC beats at this fixed rate (no distance)
-static const bool SYNC_BLE = false;         // BLE beat sync (needs antennas); IR is used instead
+static const uint32_t SYNC_HOLD_MS = 3000;  // after a (re)start: show the random phase, then sync
+static uint32_t syncHoldUntilMs = 0;
+static const bool SYNC_BLE = true;          // BLE beat sync (antennas fitted); false = face-to-face IR
 static float tofAnyM = 9.9f;                // nearest target of any status (SYNC presence gate)
 static uint32_t tofAnyMs = 0;
 static bool tofOk = false;
@@ -296,9 +310,16 @@ static void irSyncTick(uint32_t now, uint32_t beatMs) {
   }
 }
 static const uint32_t SYNC_TX_MS = 60;      // re-stamp and re-advertise this often
-static const uint32_t PEER_TIMEOUT_MS = 1500;
-static const int8_t RSSI_FAR = -105;        // weight 0 at or below this (no antennas yet)
-static const int8_t RSSI_NEAR = -65;        // weight 1 at or above this
+static const uint32_t PEER_TIMEOUT_MS = 4000;   // rides over reception gaps (both beat at 60 bpm)
+// Sync range ~3 m (antennas fitted, TX +8 dBm): a badge counts once its smoothed signal
+// reaches RSSI_JOIN and stops below RSSI_LEAVE (the gap stops flicker at the edge);
+// its pull grows from 0 at RSSI_LEAVE to full at RSSI_NEAR (~1 m). Starting guesses -
+// calibrate with a walk test (serial prints each peer's smoothed RSSI).
+static const int8_t SYNC_TX_DBM = 8;   // 0 dBm lost packets for seconds at a time even at 30 cm
+static const float RSSI_NEAR = -44.0f;   // ~2 m
+static const float RSSI_JOIN = -54.0f;   // ~3-4 m facing (walk test 2026-12-03)
+static const float RSSI_LEAVE = -58.0f;  // ~5-6 m
+static const float RSSI_TAU_S = 0.5f;
 static const float PHASE_COUPLING = 2.0f;   // 1/s per unit weight
 static const uint8_t MAX_PEERS = 8;
 
@@ -465,7 +486,8 @@ static float loudness() {
 
 static float peerWeight(const Peer& p, uint32_t now) {
   if (p.id == 0 || now - p.rxMs > PEER_TIMEOUT_MS) return 0.0f;
-  float w = (float)(p.rssi - RSSI_FAR) / (float)(RSSI_NEAR - RSSI_FAR);
+  if (!p.inRange) return 0.0f;
+  float w = (p.rssiAvg - RSSI_LEAVE) / (RSSI_NEAR - RSSI_LEAVE);
   return w < 0 ? 0 : (w > 1 ? 1 : w);
 }
 
@@ -539,6 +561,9 @@ static void fearUpdate(float dt, uint32_t now, bool sync) {
       phasePull += w * d;
       errSum += w * fabsf(d);
     }
+    // Just (re)started: keep the random phase for SYNC_HOLD_MS so the pull-in is visible
+    // (the colour still shows how far apart the beats are).
+    if ((int32_t)(now - syncHoldUntilMs) < 0) phasePull = 0.0f;
     bpm = bpmSum / wSum;  // shared heart: weighted average of everyone's own rate
     // Phase error for the display, smoothed over ~0.5 s.
     float err = coupling > 0 ? errSum / coupling : 0.0f;
@@ -636,6 +661,11 @@ static void fearRender(uint32_t now) {
                                     : NEAR[k] + (APART[k] - NEAR[k]) * ((m - 0.5f) / 0.5f);
         rgb[k] = ALONE[k] + (phaseCol - ALONE[k]) * heard;
       }
+    } else if (mode == MODE_HEART) {
+      // HEART: blood red, a touch of pink.
+      rgb[0] = 1.0f;
+      rgb[1] = 0.0f;
+      rgb[2] = 0.12f;
     } else {
       // FEAR: purple, a little hotter (pinker) when afraid.
       rgb[0] = 0.55f + 0.25f * fear;
@@ -985,9 +1015,15 @@ static void syncAdvertise() {
   advOk = Bluefruit.Advertising.start(0);
 }
 
+static void heartOnScan(ble_gap_evt_adv_report_t* report);
+
 static void onScan(ble_gap_evt_adv_report_t* report) {
   rxAny++;
   rxAnyMs = millis();
+  if (mode == MODE_HEART) {
+    heartOnScan(report);
+    return;
+  }
   uint8_t msd[16];
   uint8_t len = Bluefruit.Scanner.parseReportByType(
       report, BLE_GAP_AD_TYPE_MANUFACTURER_SPECIFIC_DATA, msd, sizeof(msd));
@@ -1005,6 +1041,12 @@ static void onScan(ble_gap_evt_adv_report_t* report) {
       }
       if (slot < 0) slot = oldest;
       Peer& p = peers[slot];
+      bool fresh = (p.id != id) || (now - p.rxMs > PEER_TIMEOUT_MS);
+      if (fresh) p.rssiAvg = report->rssi;
+      else p.rssiAvg += (1.0f - expf(-(float)(now - p.rxMs) / 1000.0f / RSSI_TAU_S)) * (report->rssi - p.rssiAvg);  // float before negating (unsigned!)
+      if (fresh) p.inRange = false;
+      if (p.rssiAvg >= RSSI_JOIN) p.inRange = true;
+      else if (p.rssiAvg < RSSI_LEAVE) p.inRange = false;
       p.id = id;
       p.rxMs = now;
       p.phase = getU16(msd + 7) / 65535.0f;
@@ -1014,6 +1056,198 @@ static void onScan(ble_gap_evt_adv_report_t* report) {
     }
   }
   if (!Bluefruit.Scanner.resume()) resumeFails++;  // the library pauses scanning after each report
+}
+
+// ---- HEART: Bluetooth heart-rate strap (Polar H10) ---------------------------------
+// Central role: scan for the standard Heart Rate service (0x180D), connect, subscribe to
+// Heart Rate Measurement (0x2A37) notifications. The H10 sends one about every second:
+// flags, bpm, optional energy, and the RR intervals (1/1024 s) of the beats since the
+// last one. The last RR ends at the most recent beat, just before the notification, so
+// each notification re-anchors the beat phase (spread out, like SYNC, so nothing skips)
+// and its RR sets the rate - the badge follows beat-to-beat variation.
+static BLEClientService hrmSvc(UUID16_SVC_HEART_RATE);
+static BLEClientCharacteristic hrmChr(UUID16_CHR_HEART_RATE_MEASUREMENT);
+static const uint32_t HEART_LATENCY_MS = 150;  // strap's beat -> its notification (estimate)
+static const float HEART_COUPLING = 0.5f;      // phase correction per notification
+static const uint32_t HEART_STALE_MS = 3000;   // no notification this long -> not live
+static bool heartRunning = false;
+static volatile uint16_t hrConn = BLE_CONN_HANDLE_INVALID;
+static volatile bool hrReady = false;          // subscribed to notifications
+static volatile bool hrConnecting = false;
+static volatile uint32_t hrConnectMs = 0;
+static volatile uint8_t hrBpm = 0;             // latest bpm the strap reported
+static volatile int8_t hrContact = -1;         // -1 not reported, 0 no skin contact, 1 contact
+static volatile uint32_t hrNotifyMs = 0;
+static volatile uint32_t hrNotifyCount = 0, hrSeen = 0, hrConnects = 0;
+static volatile uint16_t hrLastRr = 0;         // 1/1024 s
+static volatile int8_t hrRssi = 0;
+static char hrName[24] = "";
+static volatile uint32_t hrEvMs[4];
+static volatile uint16_t hrEvRr[4];
+static volatile uint8_t hrEvBpm[4];
+static volatile uint8_t hrHead = 0, hrTail = 0;
+static float heartBpm = 60.0f;
+static float heartCorr = 0.0f;                 // phase correction still to apply
+
+static void heartNotify(BLEClientCharacteristic* chr, uint8_t* data, uint16_t len) {
+  (void)chr;
+  if (len < 2) return;
+  uint8_t f = data[0];
+  int i;
+  uint16_t b;
+  if (f & 0x01) { if (len < 3) return; b = data[1] | (data[2] << 8); i = 3; }
+  else { b = data[1]; i = 2; }
+  hrContact = (f & 0x04) ? ((f & 0x02) ? 1 : 0) : -1;
+  if (f & 0x08) i += 2;                          // energy expended
+  uint16_t rr = 0;
+  if (f & 0x10)
+    while (i + 1 < len) { rr = data[i] | (data[i + 1] << 8); i += 2; }  // keep the last
+  uint32_t now = millis();
+  hrBpm = b > 255 ? 255 : b;
+  hrLastRr = rr;
+  hrNotifyMs = now;
+  hrNotifyCount++;
+  uint8_t next = (hrHead + 1) % 4;
+  if (next != hrTail) {
+    hrEvMs[hrHead] = now;
+    hrEvRr[hrHead] = rr;
+    hrEvBpm[hrHead] = hrBpm;
+    hrHead = next;
+  }
+}
+
+static void heartOnScan(ble_gap_evt_adv_report_t* report) {
+  hrSeen++;
+  if (heartRunning && !hrConnecting && hrConn == BLE_CONN_HANDLE_INVALID &&
+      Bluefruit.Scanner.checkReportForService(report, hrmSvc)) {
+    memset(hrName, 0, sizeof(hrName));
+    if (!Bluefruit.Scanner.parseReportByType(report, BLE_GAP_AD_TYPE_COMPLETE_LOCAL_NAME,
+                                             (uint8_t*)hrName, sizeof(hrName) - 1))
+      Bluefruit.Scanner.parseReportByType(report, BLE_GAP_AD_TYPE_SHORT_LOCAL_NAME,
+                                          (uint8_t*)hrName, sizeof(hrName) - 1);
+    hrRssi = report->rssi;
+    hrConnecting = true;
+    hrConnectMs = millis();
+    Bluefruit.Central.connect(report);           // scanning stops while connecting
+    return;
+  }
+  Bluefruit.Scanner.resume();
+}
+
+static void heartConnected(uint16_t conn) {
+  hrConnecting = false;
+  if (!heartRunning) { Bluefruit.disconnect(conn); return; }
+  hrConn = conn;
+  hrConnects++;
+  if (!hrmSvc.discover(conn) || !hrmChr.discover()) {
+    Serial.println("heart: no heart-rate service, disconnecting");
+    Bluefruit.disconnect(conn);
+    return;
+  }
+  hrReady = hrmChr.enableNotify();
+  Serial.println(hrReady ? "heart: connected" : "heart: subscribe FAILED");
+}
+
+static void heartDisconnected(uint16_t conn, uint8_t reason) {
+  (void)conn;
+  hrConn = BLE_CONN_HANDLE_INVALID;
+  hrReady = false;
+  hrConnecting = false;
+  Serial.print("heart: disconnected, reason 0x");
+  Serial.println(reason, HEX);
+  if (heartRunning) {
+    rxAnyMs = millis();
+    scanOk = Bluefruit.Scanner.start(0);         // look for the strap again
+  }
+}
+
+static void heartStart() {
+  heartRunning = true;
+  hrHead = hrTail = 0;
+  hrBpm = 0;
+  hrNotifyMs = 0;
+  heartCorr = 0;
+  Bluefruit.setTxPower(8);                       // no antenna: give the link every dB
+  Bluefruit.Scanner.stop();
+  Bluefruit.Scanner.clearFilters();               // (SYNC's filter)
+  Bluefruit.Scanner.useActiveScan(true);         // the strap's name is in its scan response
+  Bluefruit.Scanner.setInterval(160, 160);       // nothing else on air: listen all the time
+  rxAnyMs = millis();
+  scanOk = Bluefruit.Scanner.start(0);
+}
+
+static void heartStop() {
+  if (!heartRunning) return;
+  heartRunning = false;
+  Bluefruit.Scanner.stop();
+  if (hrConn != BLE_CONN_HANDLE_INVALID) Bluefruit.disconnect(hrConn);
+  Bluefruit.Scanner.useActiveScan(false);
+  Bluefruit.Scanner.setInterval(160, 80);
+  Bluefruit.setTxPower(0);
+}
+
+static bool heartLive(uint32_t now) {
+  return hrReady && hrNotifyMs != 0 && (int32_t)(now - hrNotifyMs) < (int32_t)HEART_STALE_MS &&
+         hrBpm > 0 && hrContact != 0;
+}
+
+static void heartUpdate(float dt, uint32_t now) {
+  while (hrTail != hrHead) {
+    uint32_t ms = hrEvMs[hrTail];
+    uint16_t rr = hrEvRr[hrTail];
+    uint8_t b = hrEvBpm[hrTail];
+    hrTail = (hrTail + 1) % 4;
+    float rrS = rr / 1024.0f;
+    if (rr && rrS > 0.27f && rrS < 2.0f) {
+      heartBpm += 0.6f * (60.0f / rrS - heartBpm);   // follow beat-to-beat, lightly smoothed
+      // The last RR ended at the strap's latest beat: pull our phase toward it.
+      uint32_t beatMs = ms - HEART_LATENCY_MS;
+      float period = 60.0f / heartBpm;
+      float myPhaseAtBeat = phase - (int32_t)(now - beatMs) / 1000.0f / period;
+      float d = wrapHalf(0.0f - myPhaseAtBeat - heartCorr);
+      heartCorr += HEART_COUPLING * d;
+    } else if (b > 0) {
+      heartBpm += 0.5f * (b - heartBpm);             // no RR: the rate alone
+    }
+  }
+  if (!heartLive(now)) return;
+
+  bpm = heartBpm < 30.0f ? 30.0f : (heartBpm > 220.0f ? 220.0f : heartBpm);
+  float period = 60.0f / bpm;
+  if (heartCorr != 0.0f) {
+    float step = heartCorr * (1.0f - expf(-dt / 0.25f));
+    if (phase + step < 0.0f) step = -phase;          // never back up past the last beat
+    phase += step;
+    heartCorr -= step;
+    if (fabsf(heartCorr) < 0.0005f) heartCorr = 0.0f;
+  }
+  phase += dt / period;
+  if (phase >= 1.0f) {
+    phase -= 1.0f;
+    beatStartMs = now;
+    pulses[pulseHead] = {now, LUB};
+    pulseHead = (pulseHead + 1) % 6;
+    dubPending = true;
+  }
+  float dubDelay = fminf(0.30f, 0.32f * period);
+  if (dubPending && (now - beatStartMs) >= (uint32_t)(dubDelay * 1000.0f)) {
+    pulses[pulseHead] = {now, DUB};
+    pulseHead = (pulseHead + 1) % 6;
+    dubPending = false;
+  }
+}
+
+// Not live: breathing blue while looking for the strap, amber once connected but with
+// no heart rate yet (strap not on skin / not wet).
+static void heartIdleRender(uint32_t now) {
+  float s = 0.5f - 0.5f * cosf(2.0f * PI * (now % 3000) / 3000.0f);
+  float v = 2.0f + 10.0f * s;
+  bool connected = hrConn != BLE_CONN_HANDLE_INVALID;
+  uint8_t r = connected ? (uint8_t)v : 0;
+  uint8_t g = connected ? (uint8_t)(v * 0.45f) : (uint8_t)(v * 0.25f);
+  uint8_t b = connected ? 0 : (uint8_t)v;
+  for (int i = 0; i < LED_RING_COUNT; i++) ring.setPixelColor(i, r, g, b);
+  ring.show();
 }
 
 static void bleSetup() {
@@ -1029,12 +1263,23 @@ static void bleSetup() {
   Bluefruit.Scanner.setInterval(160, 80);   // 100 ms interval, 50 ms window (room to advertise)
   myId = (uint16_t)(NRF_FICR->DEVICEID[0] & 0xFFFF);
   if (myId == 0) myId = 1;
+  // HEART (central role)
+  hrmSvc.begin();
+  hrmChr.setNotifyCallback(heartNotify);
+  hrmChr.begin();
+  Bluefruit.Scanner.restartOnDisconnect(false);  // heartDisconnected restarts it in HEART only
+  Bluefruit.Central.setConnectCallback(heartConnected);
+  Bluefruit.Central.setDisconnectCallback(heartDisconnected);
 }
 
 static void bleStart() {
-  Bluefruit.setTxPower(8);  // nRF52840 maximum, +8 dBm: badges reach each other without antennas
+  Bluefruit.setTxPower(SYNC_TX_DBM);  // the ~3 m sync range is set by the RSSI thresholds
   for (int i = 0; i < MAX_PEERS; i++) peers[i].id = 0;
   Bluefruit.Scanner.stop();  // clear any scan left over from a previous SYNC session
+  // Drop other devices' adverts inside the BLE handler: every report that reaches our
+  // callback pauses scanning until the callback task runs, and a busy room (50-100
+  // adverts/s from phones and laptops) kept the scanner deaf most of the time.
+  Bluefruit.Scanner.filterMSD(SYNC_COMPANY_ID);
   scanOk = Bluefruit.Scanner.start(0);
   rxAnyMs = millis();
   syncAdvertise();
@@ -1044,6 +1289,7 @@ static void bleStart() {
 static void bleStop() {
   if (!bleRunning) return;
   Bluefruit.Scanner.stop();
+  Bluefruit.Scanner.clearFilters();
   Bluefruit.Advertising.stop();
   Bluefruit.setTxPower(0);
   bleRunning = false;
@@ -1061,17 +1307,36 @@ static void modeFlash(uint8_t r, uint8_t g, uint8_t b) {
   ring.show();
 }
 
+// A random point in the beat, different on every badge: the generator is seeded from
+// the chip's unique ID (setup), and the press time is mixed in.
+static void syncRandomPhase() {
+  uint32_t r = (uint32_t)random(0x7fffffff) ^ (micros() * 2654435761u);
+  phase = (r % 1000) / 1000.0f;
+}
+
 static void enterMode(Mode m) {
   mode = m;
   if (m != MODE_SYNC) {
     bleStop();
     irSyncStop();
   }
+  if (m != MODE_HEART) heartStop();
   if (m == MODE_FEAR) modeFlash(24, 0, 0);
   else if (m == MODE_SOUND) modeFlash(0, 24, 0);
   else if (m == MODE_BEAT) modeFlash(0, 0, 24);
+  else if (m == MODE_HEART) modeFlash(24, 2, 8);
   else modeFlash(16, 0, 24);
-  if (m == MODE_FEAR || m == MODE_SYNC) {
+  if (m == MODE_HEART) {
+    micStop();
+    tofStop();
+    bpm = 60.0f;
+    heartBpm = 60.0f;
+    phase = 0.0f;
+    dubPending = false;
+    for (int p = 0; p < 6; p++) pulses[p].strength = 0;
+    heartStart();
+    Serial.println("mode: HEART");
+  } else if (m == MODE_FEAR || m == MODE_SYNC) {
     micStop();
     distM = FAR_M;
     lastValidMs = 0;
@@ -1080,6 +1345,7 @@ static void enterMode(Mode m) {
     for (int p = 0; p < 6; p++) pulses[p].strength = 0;
     tofStart();
     if (m == MODE_SYNC && SYNC_BLE) bleStart();
+    if (m == MODE_SYNC) { syncRandomPhase(); syncHoldUntilMs = millis() + SYNC_HOLD_MS; }
     if (m == MODE_SYNC) { irLastHeardMs = 0; phaseErr = 0; irPendingCorr = 0; irPrevPeerBeat = 0; }
     Serial.println(m == MODE_SYNC ? "mode: SYNC" : "mode: FEAR");
   } else {
@@ -1110,7 +1376,7 @@ static void syncRestart() {
   phaseErr = 0;
   irPendingCorr = 0;
   irPrevPeerBeat = 0;
-  phase = random(1000) / 1000.0f;
+  syncRandomPhase();
   for (int i = 0; i < LED_RING_COUNT; i++) ring.setPixelColor(i, 16, 0, 24);  // violet flash x2
   for (int k = 0; k < 2; k++) {
     for (int i = 0; i < LED_RING_COUNT; i++) ring.setPixelColor(i, 16, 0, 24);
@@ -1120,6 +1386,7 @@ static void syncRestart() {
     ring.show();
     delay(120);
   }
+  syncHoldUntilMs = millis() + SYNC_HOLD_MS;
   Serial.println("sync: restarted");
 }
 
@@ -1186,6 +1453,7 @@ static void gainFlash() {
 }
 
 void setup() {
+  randomSeed(NRF_FICR->DEVICEID[0] ^ NRF_FICR->DEVICEID[1] ^ micros());
   Serial.begin(115200);
   pinMode(PIN_USER_BUTTON, INPUT_PULLUP);
 
@@ -1209,7 +1477,7 @@ void loop() {
   ButtonEvent ev = buttonEvent(now);
   if (ev == BUTTON_SHORT) {
     enterMode(mode == MODE_SYNC ? MODE_FEAR : mode == MODE_FEAR ? MODE_SOUND
-              : mode == MODE_SOUND ? MODE_BEAT : MODE_SYNC);
+              : mode == MODE_SOUND ? MODE_BEAT : mode == MODE_BEAT ? MODE_HEART : MODE_SYNC);
   } else if (ev == BUTTON_DOUBLE) {
     syncRestart();
   } else if (ev == BUTTON_LONG) {
@@ -1224,12 +1492,13 @@ void loop() {
     if (c == 'S') enterMode(MODE_SOUND);
     if (c == 'B') enterMode(MODE_BEAT);
     if (c == 'Y') enterMode(MODE_SYNC);
+    if (c == 'H') enterMode(MODE_HEART);
     if (c == '+') sensitivity *= 0.8f;
     if (c == '-') sensitivity *= 1.25f;
   }
 
   if (mode == MODE_SOUND || mode == MODE_BEAT) processAudio();
-  else tofPoll();
+  else if (mode != MODE_HEART) tofPoll();
 
   if (now - lastFrame >= 10) {
     float dt = (now - lastFrame) / 1000.0f;
@@ -1239,6 +1508,10 @@ void loop() {
     } else if (mode == MODE_BEAT) {
       if (tempo.tick(now)) beatPulse(0.75f);
       beatRender(now);
+    } else if (mode == MODE_HEART) {
+      heartUpdate(dt, now);
+      if (heartLive(now)) fearRender(now);
+      else heartIdleRender(now);
     } else {
       fearUpdate(dt, now, mode == MODE_SYNC);
       fearRender(now);
@@ -1258,13 +1531,47 @@ void loop() {
     rxAnyMs = millis();
     scanRestarts++;
   }
+  // HEART scan watchdog: not connected and nothing heard for 4 s (or a connection attempt
+  // that never completed) - restart scanning.
+  if (mode == MODE_HEART && hrConn == BLE_CONN_HANDLE_INVALID &&
+      ((!hrConnecting && (int32_t)(millis() - rxAnyMs) > 4000) ||
+       (hrConnecting && (int32_t)(millis() - hrConnectMs) > 6000))) {
+    hrConnecting = false;
+    Bluefruit.Scanner.stop();
+    scanOk = Bluefruit.Scanner.start(0);
+    rxAnyMs = millis();
+    scanRestarts++;
+  }
   if (now - lastCharge >= 1000) {
     lastCharge = now;
     chargeRule();
   }
   if (now - lastPrint >= 500) {
     lastPrint = now;
-    if (mode == MODE_BEAT) {
+    if (mode == MODE_HEART) {
+      Serial.print("HEART  ");
+      if (hrConn == BLE_CONN_HANDLE_INVALID) {
+        Serial.print(hrConnecting ? "connecting" : "scanning");
+        Serial.print(scanOk ? " (scan ok)" : " (scan FAIL)");
+        Serial.print("  adverts heard ");
+        Serial.print(hrSeen);
+        Serial.print("  restarts ");
+        Serial.print(scanRestarts);
+      } else {
+        Serial.print(hrReady ? "connected" : "connected, not subscribed");
+      }
+      if (hrName[0]) { Serial.print("  strap \""); Serial.print(hrName); Serial.print("\" rssi "); Serial.print(hrRssi); }
+      Serial.print("  bpm ");
+      Serial.print(hrBpm);
+      Serial.print("  rr ");
+      Serial.print(hrLastRr * 1000UL / 1024UL);
+      Serial.print(" ms  contact ");
+      Serial.print(hrContact < 0 ? "n/a" : hrContact ? "yes" : "NO");
+      Serial.print("  notifications ");
+      Serial.print(hrNotifyCount);
+      Serial.print(heartLive(now) ? "  LIVE" : "");
+      Serial.println();
+    } else if (mode == MODE_BEAT) {
       Serial.print("BEAT  ");
       Serial.print(tempo.locked() ? "locked " : "listening ");
       Serial.print(tempo.bpm(), 0);
@@ -1320,12 +1627,16 @@ void loop() {
         Serial.print("  peers ");
         Serial.print(peersNear);
         for (int i = 0; i < MAX_PEERS; i++) {
-          if (peerWeight(peers[i], now) <= 0) continue;
+          if (peers[i].id == 0 || now - peers[i].rxMs > PEER_TIMEOUT_MS) continue;  // all heard
           float peerNow = peers[i].phase + (now - peers[i].rxMs) / 1000.0f * peers[i].effBpm / 60.0f;
           Serial.print("  [");
           Serial.print(peers[i].id, HEX);
           Serial.print(" rssi ");
           Serial.print(peers[i].rssi);
+          Serial.print(" avg ");
+          Serial.print(peers[i].rssiAvg, 0);
+          Serial.print(peers[i].inRange ? " IN w " : " out w ");
+          Serial.print(peerWeight(peers[i], now), 2);
           Serial.print(" dphase ");
           Serial.print(wrapHalf(peerNow - phase), 2);
           Serial.print("]");
