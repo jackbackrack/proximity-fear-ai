@@ -3,7 +3,7 @@
 // A pebble rounded all the way round: the edge is one half circle from the front face to
 // the back face (radius = half the thickness), the same everywhere, widest at the middle
 // of the thickness, which falls on the USB-C receptacle. The outline is a perfect circle
-// (63.2 mm, concentric with the board). The USB-C face sits ~1.4 mm in from the surface (the plug's end stops 2 mm
+// (63.9 mm, concentric with the board). The USB-C face sits ~1.4 mm in from the surface (the plug's end stops 2 mm
 // short of it), and the opening is only a
 // round-ended slot the shape of the receptacle's metal shell, split by the seam so the
 // halves clamp it from above and below.
@@ -28,19 +28,24 @@
 // clear of the JST header, resting over the plug's wires; its other edge stops just
 // short of the button.
 //
-// Print: front shell front-face down, back cup floor down, both with supports (build
-// plate only) under the rounded edge; plunger pin end down. PETG or PLA, 0.2 mm layers.
+// Printers: set `printer` (export.sh makes every part for both, into stl/<printer>/).
+//   "fuse1": Formlabs Fuse 1 SLS (nylon): ~0.1 mm a side, no supports, any orientation.
+//   "x2d":   Bambu X2D FDM: looser fits; front shell front-face down and back cup floor
+//            down, with supports (build plate only) under the round edge.
+// Every clearance that depends on the printer is a tol(fuse1, x2d) pair below.
 //
 // part = "front" | "back" | "plunger" | "assembly" | "section"
 part = "assembly";
+printer = "fuse1";             // "fuse1" (SLS) | "x2d" (FDM)
+function tol(fuse1, x2d) = printer == "x2d" ? x2d : fuse1;
 
 $fn = 96;
 
 // ---- Board (measured) and parts the case must clear (board coordinates) -------------
-board_d   = 51.55;    // measured, including the mouse-bite stubs
+board_d   = 51.25;    // measured (largest diameter of the circle)
 board_t   = 2.0;      // measured
 tab_w     = 12.0;     // USB-C tab at 6 o'clock
-tab_y     = -29.14;   // tab edge (design)
+tab_y     = -(55.15 - board_d / 2);   // tab edge: 55.15 mm measured from the far edge (-29.53)
 rim_in    = 24.0;     // case bears on the board from this radius out (LEDs end at r 22.6)
 
 usb_mouth_y = tab_y - 1.0;                // receptacle face: its metal sticks out 1 mm past the board (measured)
@@ -48,10 +53,10 @@ usb_mouth_z = -board_t - 1.63;            // its centre height (3.26 mm part, on
 jst_box   = [[13.9, -4.35], [23.6, 4.35]];  jst_h = 5.4;  // mouth toward the centre
 sw_xy     = [-20.2, 0];   sw_h = 1.5;     // TS-1187A, on the back
 mod_box   = [[-7.75, 1.43], [7.75, 23.68]];  mod_h = 3.0;   // E73 module
-usb_box   = [[-4.47, -30.14], [4.47, -21.55]];  usb_h = 3.26;
+usb_box   = [[-4.47, tab_y - 1.0], [4.47, tab_y + 7.59]];  usb_h = 3.26;
 
 // ---- Diffuser and battery ------------------------------------------------------------
-acr_d     = 49.88;    // measured
+acr_d     = 48.82;    // measured
 acr_t     = 2.0;
 acr_id    = 15.0;
 bat       = [30, 38, 5];       // x, y, z (long side along y)
@@ -60,17 +65,18 @@ bat_c     = [board_d / 2 - bat_inset - bat[0] / 2, 0];   // (-1.5, 0)
 ant       = [14.25, 50, 1.3];  // flat antenna, long side along y, on the cup floor
 
 // ---- Case ----------------------------------------------------------------------------
-clr       = 0.25;              // radial clearance: board in its bore, diffuser in its pocket
-clr_tab   = 0.6;               // board's USB tab end to the wall (0.1 was too tight on the real board)
+clr       = tol(0.1, 0.25);    // radial clearance: board in its bore, diffuser in its pocket
+clr_tab   = tol(0.1, 0.2);     // board's USB tab end to the wall (tab_y is measured)
 wall_tab  = 0.45;              // thinnest wall left outside the tab pocket (near the board's front face)
 lip_t     = 1.0;
 lip_cover = 1.0;               // how far the lip overlaps the diffuser edge
 spacer_h  = 0.84;              // LED height: the diffuser rests on the LEDs
 floor_t   = 1.2;               // back cup floor
 wall_cup  = 1.4;               // back cup wall
-round_r   = 31.6;              // radius at the widest point: 63.2 mm round, concentric with the
+round_r   = 31.95;             // radius at the widest point: 63.9 mm round, concentric with the
                                // board, so the frame round the PCB is the same width all round
-                               // (~5.8 mm). The USB-C face sits ~1.4 mm in from the surface.
+                               // (~6.1 mm). The USB-C face sits ~1.4 mm in from the surface; the measured
+                               // tab (55.15 mm) needs this much to keep ~0.5 mm of wall at its corners.
 round_cy  = 0;
 ant_c     = [0, round_cy];   // antenna centred on the floor; it is flexible, and its ends curve
                              // ~1 mm up the inside of the rounded back (defined after round_cy)
@@ -93,7 +99,7 @@ usb_open_w = 8.94 + 0.2;
 usb_open_h = 3.26 + 0.2;
 
 // Back cup: tongue that rises into the front shell (locates it), board bearing posts.
-fit       = 0.15;              // radial clearance of the tongue in the shell
+fit       = tol(0.1, 0.15);    // radial clearance of the tongue in the shell
 tongue_t  = 1.2;
 tongue_h  = 1.55;             // up to just under the board's back face
 post_ang  = [45, 160, 200, 315];   // clear of the JST, button, USB and battery corners
@@ -103,7 +109,7 @@ post_ang  = [45, 160, 200, 315];   // clear of the JST, button, USB and battery 
 // face. Between the board's bore and the outside, clear of the JST (0 deg),
 // ring (90), button (180) and USB-C (270).
 ins_ang    = [20, 160, 200, 340];
-ins_r      = 28.3;             // from the board centre: ~1 mm wall to the bore, ~0.8 mm to the outside at the hole's top
+ins_r      = 28.3;             // from the board centre: ~1.3 mm wall to the bore, ~1.1 mm to the outside at the hole top
 ins_hole_d = 2.6;             // ~0.4 under the 3.0 mm knurl: the melt fills round it
 ins_len    = 3.0;
 ins_extra  = 0.5;              // hole deeper than the insert (melt overflow, screw tip)
@@ -116,26 +122,29 @@ boss_d     = 6.4;              // screw column inside the cup
 ring_od      = 10.0;           // outside diameter
 ring_wire    = 1.2;            // wire thickness (measure yours: 1.0-1.6 typical)
 ring_out     = 6.2;            // how far the ring stands out (its inside clears the module)
-ring_gap     = 0.15;           // clearance round the wire in its groove
+ring_gap     = tol(0.1, 0.15); // clearance round the wire in its groove
 ring_cy      = round_cy + round_r + ring_out - ring_od / 2;   // ring centre (y)
 
 // Button plunger (captive: flange inside the cup, rod up to the button).
-pl_hole_d   = 3.3;
+pl_hole_d   = tol(3.1, 3.3);   // pin hole in the floor (pin 2.9)
+pl_clr      = tol(0.1, 0.2);   // radial: flange in its guide tube
 chg_led_xy  = [9.5, -15.5];   // charge LED (red 0603) on the back, under the battery
 chg_hole_d  = 2.5;
 chg_hole_xy = [chg_led_xy[0], bat_c[1] - bat[1] / 2 - 0.3 - chg_hole_d / 2];   // just past the battery's edge
 pl_pin_d    = 2.9;
 pl_flange_d = 5.0;
-pl_flange_t = 0.8;
-pl_proud    = 1.0;             // how far the pin stands out of the back
+pl_flange_t = 4.0;             // as deep as the guide tube, so the tube guides it straight
+pl_proud    = 2.0;             // how far the pin stands out of the back
 pl_rod_d    = 2.4;
-pl_tube_h   = 4.0;             // guide tube around the flange, above the floor
+pl_disc_d   = 4.2;             // flat disc on the rod's end, square on the button (5.1 mm body)
+pl_disc_t   = 0.6;
+pl_tube_h   = pl_flange_t;     // guide tube around the flange, above the floor
 
 // ---- Outline (plan view) --------------------------------------------------------------
 module bore2d() {              // board circle + USB tab, with clearance; convex
   hull() {
     circle(r = r_in);
-    translate([-tab_w / 2 - clr, tab_y - clr_tab]) offset(r = 1) offset(delta = -1)   // round corners
+    translate([-tab_w / 2 - clr, tab_y - clr_tab]) offset(r = 0.5 + clr_tab) offset(delta = -0.5 - clr_tab)   // the board's 0.5 mm corners
       square([tab_w + 2 * clr, 10]);
   }
 }
@@ -263,13 +272,15 @@ module back_cup_body() {
       }
       // Plunger guide tube around the flange.
       translate([sw_xy[0], sw_xy[1], z_floor - 0.01]) difference() {
-        cylinder(d = pl_flange_d + 0.4 + 1.6, h = pl_tube_h);   // clear of the battery
-        translate([0, 0, -1]) cylinder(d = pl_flange_d + 0.4, h = pl_tube_h + 2);
+        cylinder(d = pl_flange_d + 2 * pl_clr + 1.6, h = pl_tube_h);   // clear of the battery
+        translate([0, 0, -1]) cylinder(d = pl_flange_d + 2 * pl_clr, h = pl_tube_h + 2);
       }
     }
     // Charge-light hole: the LED is under the battery, so this shows the glow that
     // leaks out past the battery's edge.
     translate([chg_hole_xy[0], chg_hole_xy[1], z_back - 1]) cylinder(d = chg_hole_d, h = floor_t + 6, $fn = 32);
+    // Plunger guide bore, also through the cup's curved wall where the flange reaches it.
+    translate([sw_xy[0], sw_xy[1], z_floor]) cylinder(d = pl_flange_d + 2 * pl_clr, h = pl_tube_h + 0.01);
     // Plunger hole through the floor.
     translate([sw_xy[0], sw_xy[1], z_back - 1]) cylinder(d = pl_hole_d, h = floor_t + 2);
     usb_hole();   // lower half of the USB-C opening
@@ -298,6 +309,7 @@ module plunger() {
     translate([0, 0, z_back - pl_proud]) cylinder(d = pl_pin_d, h = floor_t + pl_proud);
     translate([0, 0, z_floor]) cylinder(d = pl_flange_d, h = pl_flange_t);
     translate([0, 0, z_floor + pl_flange_t]) cylinder(d = pl_rod_d, h = (sw_top - 0.1) - (z_floor + pl_flange_t));
+    translate([0, 0, sw_top - 0.1 - pl_disc_t]) cylinder(d = pl_disc_d, h = pl_disc_t);   // flat end on the button
   }
 }
 module plunger_print() { translate([-sw_xy[0], -sw_xy[1], -z_back + pl_proud]) plunger(); }
@@ -326,10 +338,10 @@ sp_parts = [
 ];
 sp_mic     = [4.5, 0];        // the mic's sound port through the board (mic on the back)
 sp_mic_d   = 1.6;
-sp_clr     = 0.1;             // snug: each pocket is the part plus this all round
+sp_clr     = tol(0.1, 0.15);  // snug: each pocket is the part plus this all round
 sp_close   = 0.35;            // pockets closer than 2x this merge (no unprintable slivers)
 sp_flare   = 30;              // deg from vertical
-sp_r       = acr_id / 2 - 0.15;   // in the diffuser hole
+sp_r       = acr_id / 2 - tol(0.1, 0.15);   // in the diffuser hole
 sp_flange_r = 8.2;            // under the diffuser; the inner ring's LEDs start at r 8.4
 sp_flange_t = spacer_h - 0.04;    // the diffuser (on the LEDs) holds it down
 sp_h       = spacer_h + acr_t;    // flush with the diffuser's front face
