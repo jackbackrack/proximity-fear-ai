@@ -48,15 +48,16 @@ tab_w     = 12.0;     // USB-C tab at 6 o'clock
 tab_y     = -(55.15 - board_d / 2);   // tab edge: 55.15 mm measured from the far edge (-29.53)
 rim_in    = 24.0;     // case bears on the board from this radius out (LEDs end at r 22.6)
 
-usb_mouth_y = tab_y - 1.0;                // receptacle face: its metal sticks out 1 mm past the board (measured)
+usb_proud = 56.25 - 55.15;                // receptacle metal past the board's tab end: 56.25 mm from the far edge (measured)
+usb_mouth_y = tab_y - usb_proud;          // receptacle face (-30.63)
 usb_mouth_z = -board_t - 1.63;            // its centre height (3.26 mm part, on the back)
 jst_box   = [[13.9, -4.35], [23.6, 4.35]];  jst_h = 5.4;  // mouth toward the centre
 sw_xy     = [-20.2, 0];   sw_h = 1.5;     // TS-1187A, on the back
 mod_box   = [[-7.75, 1.43], [7.75, 23.68]];  mod_h = 3.0;   // E73 module
-usb_box   = [[-4.47, tab_y - 1.0], [4.47, tab_y + 7.59]];  usb_h = 3.26;
+usb_box   = [[-4.47, usb_mouth_y], [4.47, tab_y + 7.59]];  usb_h = 3.26;
 
 // ---- Diffuser and battery ------------------------------------------------------------
-acr_d     = 48.82;    // measured
+acr_d     = 49.85;    // measured (2026-12-05; was 48.82)
 acr_t     = 2.0;
 acr_id    = 15.0;
 bat       = [30, 38, 5];       // x, y, z (long side along y)
@@ -82,7 +83,7 @@ ant_c     = [0, round_cy];   // antenna centred on the floor; it is flexible, an
                              // ~1 mm up the inside of the rounded back (defined after round_cy)
 
 r_in      = board_d / 2 + clr;            // board bore (26.03)
-r_acr     = acr_d / 2 + clr;              // diffuser pocket (25.19)
+r_acr     = acr_d / 2 + clr;              // diffuser pocket (25.03 on fuse1)
 z_front   = spacer_h + acr_t + lip_t;     // +4.0
 z_bat     = -board_t - mod_h - 0.2;       // battery top (-5.2)
 z_ant     = z_bat - bat[2];               // battery bottom = antenna top (-10.2)
